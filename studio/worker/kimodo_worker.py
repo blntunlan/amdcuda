@@ -10,20 +10,159 @@ Protokol (JSON Lines):
             {"event": "done", "id": ..., "ok": true, "files": {...}, "checks": {...}} |
             {"event": "error", "id": ..., "message": ...}
 Sadece "@@" ile başlayan stdout satırları protokoldür; diğer her şey log'dur.
+
+Kontrol komutları (iş çalışırken de okunur): {"cmd": "cancel", "id": ...}, {"cmd": "ping"}.
+İş sürerken her HEARTBEAT_SEC saniyede {"event": "heartbeat", "stage": ..., ...} yazılır;
+aşama değişimleri ve denoising adımları {"event": "progress", ...} olarak gelir.
 """
 
 import json
+import math
 import os
+import queue
 import sys
+import threading
 import time
 import traceback
 
 PROTO = "@@"
+HEARTBEAT_SEC = float(os.environ.get("KIMODO_HEARTBEAT_SEC", "5"))
+_emit_lock = threading.Lock()
+
+
+def _finite(o):
+    """NaN/Inf -> None, so the server always gets valid JSON."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
 
 
 def emit(obj):
-    sys.stdout.write(PROTO + json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    try:
+        line = json.dumps(obj, ensure_ascii=False, allow_nan=False)
+    except ValueError:
+        line = json.dumps(_finite(obj), ensure_ascii=False, allow_nan=False)
+    with _emit_lock:
+        sys.stdout.write(PROTO + line + "\n")
+        sys.stdout.flush()
+
+
+class JobCancelled(Exception):
+    pass
+
+
+class JobState:
+    """What the current job is doing; read by the heartbeat thread, set by the main loop."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.id = None
+        self.stage = None
+        self.started = 0.0
+        self.stage_since = 0.0
+        self.step = 0
+        self.steps = 0
+        self.cancel = threading.Event()
+
+    def begin(self, job_id):
+        with self.lock:
+            self.id, self.stage, self.step, self.steps = job_id, "starting", 0, 0
+            self.started = self.stage_since = time.time()
+            self.cancel.clear()
+
+    def end(self):
+        with self.lock:
+            self.id = None
+            self.stage = None
+
+    def set_stage(self, stage, **info):
+        with self.lock:
+            self.stage, self.stage_since = stage, time.time()
+            job_id = self.id
+        emit({"event": "progress", "id": job_id, "stage": stage, **info})
+
+    def check_cancel(self):
+        if self.cancel.is_set():
+            raise JobCancelled("iş iptal edildi")
+
+    def snapshot(self):
+        with self.lock:
+            now = time.time()
+            return {
+                "id": self.id,
+                "stage": self.stage,
+                "elapsed_sec": round(now - self.started, 1),
+                "stage_sec": round(now - self.stage_since, 1),
+                "step": self.step,
+                "steps": self.steps,
+            }
+
+
+STATE = JobState()
+
+
+def free_ram_gib():
+    try:
+        import psutil
+
+        return round(psutil.virtual_memory().available / 2**30, 2)
+    except Exception:
+        return None
+
+
+def heartbeat_loop():
+    while True:
+        time.sleep(HEARTBEAT_SEC)
+        snap = STATE.snapshot()
+        if snap["id"] is not None:
+            emit({"event": "heartbeat", **snap, "rss_gib": rss_gib(), "free_ram_gib": free_ram_gib()})
+
+
+def stdin_loop(jobs):
+    """Reads stdin; answers cancel/ping at once (also mid-job), queues everything else."""
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            msg = None
+        if isinstance(msg, dict) and msg.get("cmd") == "cancel":
+            hit = msg.get("id") is not None and msg.get("id") == STATE.id
+            if hit:
+                STATE.cancel.set()
+            emit({"event": "cancel_ack", "id": msg.get("id"), "running": hit})
+            continue
+        if isinstance(msg, dict) and msg.get("cmd") == "ping":
+            emit({"event": "pong", "rss_gib": rss_gib(), **STATE.snapshot()})
+            continue
+        jobs.put(line)
+    jobs.put(None)
+
+
+def install_step_progress(model):
+    """Count denoising steps (Kimodo's multi-prompt path ignores progress_bar) and honour cancel."""
+    orig = model.denoising_step
+    last = [0.0]
+
+    def step(*args, **kwargs):
+        STATE.check_cancel()
+        out = orig(*args, **kwargs)
+        with STATE.lock:
+            STATE.step += 1
+            n, total = STATE.step, STATE.steps
+        now = time.time()
+        if now - last[0] >= 2.0 or n == total:
+            last[0] = now
+            emit({"event": "progress", "id": STATE.id, "stage": "denoising", "step": n, "steps": total})
+        return out
+
+    model.denoising_step = step
 
 
 def rss_gib():
@@ -119,8 +258,24 @@ def main():
         emit({"event": "fatal", "message": "GPU yok (torch.cuda.is_available()=False). Sessiz CPU fallback kapalı."})
         return 2
 
-    model = load_model(model_name, device=device, default_family="Kimodo")
+    # The 8B LLM2Vec text encoder does not fit in 16 GB RAM next to everything else.
+    # LazySplitEncoder caches each prompt's vector on disk and loads the LLM only
+    # for a new prompt, freeing it afterwards. KIMODO_LAZY_ENCODER=0 restores the stock encoder.
+    # The LLM goes on the GPU (KIMODO_ENCODER_GPU_GIB, default 4 GiB, clamped to free VRAM - 1 GiB);
+    # a RAM/VRAM guard refuses the load with a clear error instead of swapping.
+    text_encoder = None
+    if os.environ.get("KIMODO_LAZY_ENCODER", "1") != "0":
+        from split_encoder import LazySplitEncoder
+
+        cache_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache", "text_emb")
+        text_encoder = LazySplitEncoder(
+            cache_dir,
+            log=lambda message: print(message, flush=True),
+            progress=STATE.set_stage,
+        )
+    model = load_model(model_name, device=device, default_family="Kimodo", text_encoder=text_encoder)
     studio_constraints.install_empty_constraint_fix(model)
+    install_step_progress(model)
     skeleton = model.skeleton
     if isinstance(skeleton, SOMASkeleton30):
         skeleton = skeleton.somaskel77.to(device)
@@ -133,21 +288,22 @@ def main():
             "fps": model.fps,
             "load_sec": round(time.time() - t0, 1),
             "rss_gib": rss_gib(),
+            "encoder_gpu_gib": getattr(text_encoder, "gpu_gib", None),
         }
     )
 
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    jobs = queue.Queue()
+    threading.Thread(target=stdin_loop, args=(jobs,), daemon=True).start()
+    threading.Thread(target=heartbeat_loop, daemon=True).start()
+    while True:
+        line = jobs.get()
+        if line is None:
+            break
         job_id = None
         try:
             job = json.loads(line)
             if job.get("cmd") == "quit":
                 break
-            if job.get("cmd") == "ping":
-                emit({"event": "pong", "rss_gib": rss_gib()})
-                continue
             if job.get("cmd") == "export_skin":
                 os.makedirs(job["out_dir"], exist_ok=True)
                 export_skin(job["out_dir"])
@@ -162,6 +318,7 @@ def main():
                 emit({"event": "converted", "view": job["view"], "frames": int(d["posed_joints"].shape[0])})
                 continue
             job_id = job["id"]
+            STATE.begin(job_id)
             steps = int(job.get("steps", 50))
             seed = job.get("seed")
             postprocess = bool(job.get("postprocess", False))
@@ -173,7 +330,24 @@ def main():
             prompt = " ".join(texts)
             duration = round(n_frames / model.fps, 3)
 
-            emit({"event": "progress", "id": job_id, "stage": "generating"})
+            # Encode every missing segment prompt with ONE LLM load before generating, so the
+            # model's per-segment encoder calls below are all cache hits.
+            enc_stats = None
+            if text_encoder is not None:
+                missing = text_encoder.missing(texts)
+                STATE.set_stage("text_encoding", cached=len(set(texts)) - len(missing), missing=len(missing))
+                if missing:
+                    if device != "cpu":
+                        torch.cuda.empty_cache()
+                    t_enc = time.time()
+                    text_encoder(missing)
+                    enc_stats = {**text_encoder.last_stats, "total_sec": round(time.time() - t_enc, 1)}
+                STATE.check_cancel()
+            with STATE.lock:
+                STATE.steps = steps * len(texts)
+            STATE.set_stage("generating", steps=steps * len(texts))
+            if device != "cpu":
+                torch.cuda.reset_peak_memory_stats()
             t1 = time.time()
             if seed is not None:
                 seed_everything(int(seed))
@@ -189,6 +363,7 @@ def main():
                 return_numpy=True,
             )
             gen_sec = time.time() - t1
+            STATE.set_stage("exporting")
             ground = None
             if job.get("ground_fix", True):
                 # toe IK: bend the toes instead of letting the toe tip go below the floor (body unchanged)
@@ -228,6 +403,7 @@ def main():
                 "model": model_name,
                 "fps": model.fps,
                 "gen_sec": round(gen_sec, 2),
+                "encoder": enc_stats,
                 "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
                 "checks": checks,
             }
@@ -247,12 +423,20 @@ def main():
                     "files": files,
                     "checks": checks,
                     "gen_sec": meta["gen_sec"],
+                    "encoder": enc_stats,
                     "rss_gib": rss_gib(),
                     "vram_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if device != "cpu" else None,
                 }
             )
+        except JobCancelled as e:
+            emit({"event": "error", "id": job_id, "cancelled": True, "message": str(e)})
         except Exception as e:
-            emit({"event": "error", "id": job_id, "message": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-2000:]})
+            kind = "memory" if type(e).__name__ == "EncoderMemoryError" else None
+            emit({"event": "error", "id": job_id, "kind": kind, "message": f"{type(e).__name__}: {e}", "trace": traceback.format_exc()[-2000:]})
+        finally:
+            STATE.end()
+            if device != "cpu":
+                torch.cuda.empty_cache()
     return 0
 
 

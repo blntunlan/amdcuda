@@ -24,6 +24,7 @@ from kimodo.constraints import (
     Root2DConstraintSet,
 )
 from kimodo.skeleton import SOMASkeleton30
+from split_encoder import normalize_prompt
 
 EFFECTORS = {
     "left-hand": (LeftHandConstraintSet, "LeftHand"),
@@ -70,11 +71,10 @@ def parse_segments(job, fps):
     segs = job.get("segments") or [{"prompt": job["prompt"], "duration": job.get("duration", 3.0)}]
     texts, frames = [], []
     for s in segs:
-        p = str(s["prompt"]).strip()
+        # Kimodo's own normalisation (kimodo.sanitize); the text encoder cache keys on it too.
+        p = normalize_prompt(str(s["prompt"]))
         if not p:
             raise ValueError("boş segment prompt'u")
-        if not p.endswith("."):
-            p += "."
         d = float(s.get("duration", 3.0))
         if not 0.5 <= d <= 10.0:
             raise ValueError(f"segment süresi 0.5-10 sn olmalı: {d}")

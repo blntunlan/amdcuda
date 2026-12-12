@@ -22,3 +22,19 @@ bridge/RX6650-CUDA-Bridge/reports/*local*
 # OS artifacts
 .DS_Store
 Thumbs.db
+node_modules/
+.venv/
+venv/
+.pytest_cache/
+.env
+.env.*
+!.env.example
+dist/
+build/
+Intermediate/
+Saved/
+DerivedDataCache/
+Binaries/
+.godot/
+.cache/
+cache/
